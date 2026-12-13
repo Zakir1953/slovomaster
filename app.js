@@ -1,6 +1,6 @@
 'use strict';
 // Веб-версия игры SlovoMaster (СловоМастер) для iPhone - PWA.
-// Повторяет Android-приложение: «Угадай слово», «Викторина», «Кроссворд дня», «Кроссворд», «Филворд».
+// Повторяет Android-приложение: «Угадай слово», «Викторина», «Кроссворд дня», «Кроссворд», «Филворд», «Колесо слов».
 // Игра целиком работает в телефоне: словарь (data/words.txt, выгружается из slovomaster.db
 // командой export-data.bat) скачивается один раз и хранится в IndexedDB, прогресс - в localStorage.
 
@@ -199,6 +199,7 @@ const Dict = {
   answer: [], question: [],
   cat: null, kind: null, diff: null, qual: null, qhash: null,
   byAnswer: null,            // ответ -> номера строк
+  wheel: new Set(),          // загадываемые слова «Колеса слов» (таблица wheel_word)
   get count() { return this.answer.length; }
 };
 
@@ -277,6 +278,7 @@ function parseDictionary(text) {
   const lines = text.split('\n');
   const answer = [], question = [], cat = [], kind = [], diff = [], qual = [];
   const templates = new Map();
+  const wheel = new Set();
   for (let line of lines) {
     if (line.endsWith('\r')) line = line.slice(0, -1);
     if (!line) continue;
@@ -286,6 +288,7 @@ function parseDictionary(text) {
         answer.push(f[1]); question.push(f[2]);
         cat.push(+f[3]); kind.push(+f[4]); diff.push(+f[5]); qual.push(+f[6]);
         break;
+      case 'X': wheel.add(f[1]); break;
       case 'V': Dict.version = f[1]; break;
       case 'C': Dict.categoryNames.set(+f[1], f[2]); break;
       case 'T': templates.set(+f[1], { id: +f[1], rows: +f[2], cols: +f[3], slots: [] }); break;
@@ -305,6 +308,8 @@ function parseDictionary(text) {
   Dict.qual = Uint8Array.from(qual);
   Dict.qhash = Uint32Array.from(question, hashText);
   Dict.templates = [...templates.values()];
+  Dict.wheel = wheel;
+  wheelGenerator = null;
   Dict.categoryList = [...Dict.categoryNames].map(([id, name]) => ({ id, name }))
     .sort((a, b) => cmp(a.name, b.name));
   Dict.byAnswer = new Map();
@@ -1379,6 +1384,225 @@ class QuizGame {
   }
 }
 
+// ==================== «Колесо слов» ====================
+
+const WHEEL_MAX_ROWS = 8;
+const WHEEL_MAX_THREE_LETTER = 3;   // коротких слов немного - их угадывают первыми
+const WHEEL_BONUS_POINTS = 1;
+
+// Сколько раз встречается каждая буква А..Я (Ё в словаре нет); null - в слове есть другие знаки
+function letterCounts(word) {
+  const c = new Uint8Array(32);
+  for (let i = 0; i < word.length; i++) {
+    const k = word.charCodeAt(i) - 0x410;
+    if (k < 0 || k >= 32) return null;
+    c[k]++;
+  }
+  return c;
+}
+
+function countsFit(need, have) {
+  for (let i = 0; i < 32; i++) if (need[i] > have[i]) return false;
+  return true;
+}
+
+// Подбор букв (WheelGenerator.kt): берётся простое нарицательное слово нужной длины (wheel_word),
+// его буквы ставятся в круг. Загадываются простые слова, которые из них складываются (каждая буква -
+// не больше раз, чем есть в круге), до 8 строк; главное слово - всегда. Любое другое слово словаря - бонусное.
+let wheelGenerator = null;
+
+function getWheelGenerator() {
+  if (!wheelGenerator) {
+    const seen = new Set();
+    const words = [];
+    for (let i = 0; i < Dict.count; i++) {
+      const a = Dict.answer[i];
+      if (Dict.qual[i] > 3 || a.length < 3 || a.length > 7 || seen.has(a)) continue;
+      seen.add(a);
+      const c = letterCounts(a);
+      if (c) words.push({ word: a, counts: c });
+    }
+    wheelGenerator = { words };
+  }
+  return wheelGenerator;
+}
+
+function generateWheel(letterCount, minRows) {
+  const gen = getWheelGenerator();
+  const simple = Dict.wheel;
+  const aUse = Progress.answerUsage();
+  const use = (w) => aUse.get(w) || 0;
+  // Главные слова - реже всего встречавшиеся игроку, из равных - в случайном порядке
+  const bases = rnd.shuffle([...simple].filter((w) => w.length === letterCount && letterCounts(w)))
+    .sort((a, b) => use(a) - use(b));
+  for (const base of bases.slice(0, 400)) {
+    const have = letterCounts(base);
+    const accepted = gen.words.filter((e) => e.word.length <= letterCount && countsFit(e.counts, have)).map((e) => e.word);
+    const targets = accepted.filter((w) => simple.has(w));
+    if (targets.length < minRows || !targets.includes(base)) continue;
+    const others = rnd.shuffle(targets.filter((w) => w !== base)).sort((a, b) => use(a) - use(b));
+    const chosen = [base];
+    let short = 0;
+    for (const w of others) {
+      if (chosen.length >= WHEEL_MAX_ROWS) break;
+      if (w.length === 3) {
+        if (short >= WHEEL_MAX_THREE_LETTER) continue;
+        short++;
+      }
+      chosen.push(w);
+    }
+    if (chosen.length < minRows) continue;
+    return {
+      letters: rnd.shuffle([...base]),
+      answers: chosen.sort((a, b) => a.length - b.length || cmp(a, b)),
+      accepted: new Set(accepted)
+    };
+  }
+  throw new Error('Не удалось подобрать буквы');
+}
+
+// Режим «Колесо слов» (WheelViewModel.kt): буквы по кругу, из них составляются слова движением пальца
+class WheelGame {
+  constructor() {
+    this.level = Math.min(2, Math.max(0, Progress.getInt('wheel_level', 0)));
+    this.newGame();
+  }
+
+  // Букв в круге по уровню: 5, 6, 7
+  get letterCount() { return 5 + this.level; }
+  get solved() { return this.rows.length > 0 && this.found.size === this.rows.length; }
+  get typed() { return this.path.map((i) => this.letters[i]).join(''); }
+
+  // Очков за строку: число букв, минус буквы, открытые подсказкой
+  rowPoints(row) {
+    const open = this.opened.get(row);
+    return Math.max(0, this.rows[row].answer.length - (open ? open.size : 0));
+  }
+
+  newGame() {
+    this.loading = true;
+    this.letters = [];
+    this.rows = [];             // загаданные слова с вопросами
+    this.accepted = new Set();
+    this.found = new Set();     // отгаданные строки
+    this.opened = new Map();    // буквы, открытые подсказкой: строка -> позиции
+    this.bonus = [];            // найденные бонусные слова
+    this.selectedRow = 0;       // строка, вопрос к которой показан
+    this.path = [];             // буквы круга, по которым ведут пальцем
+    this.gameEarned = 0;
+    this.message = null;
+    this.messageGood = false;
+    this.error = null;
+    const token = this.token = {};
+    later(() => {
+      if (this.token !== token) return;
+      try {
+        if (!Dict.wheel.size) {
+          throw new Error('Для «Колеса слов» нужен новый словарь. Откройте игру при включённом интернете.');
+        }
+        const wheel = generateWheel(this.letterCount, this.level === 0 ? 4 : 5);
+        const found = clues(wheel.answers, 1);
+        this.rows = wheel.answers.map((a) => found.get(a) || { answer: a, question: '', category: '' });
+        this.letters = wheel.letters;
+        this.accepted = wheel.accepted;
+        Progress.markUsed(this.rows.map((p) => p.answer), this.rows.map((p) => p.question).filter((q) => q));
+      } catch (e) {
+        console.error(e);
+        this.error = e.message;
+      }
+      this.loading = false;
+      render();
+    });
+  }
+
+  setLevel(level) {
+    if (level === this.level) return;
+    Progress.putInt('wheel_level', level);
+    this.level = level;
+    this.newGame();
+  }
+
+  selectRow(row) { if (row >= 0 && row < this.rows.length) this.selectedRow = row; }
+
+  // Буквы в круге меняются местами - иногда так легче увидеть слово
+  shuffle() {
+    if (this.letters.length < 2) return;
+    let letters = rnd.shuffle(this.letters);
+    if (letters.join('') === this.letters.join('')) letters = this.letters.slice().reverse();
+    this.letters = letters;
+    this.path = [];
+  }
+
+  // Палец коснулся буквы - начало слова
+  startPath(index) {
+    if (this.solved || this.loading) return;
+    this.path = [index];
+    this.message = null;
+  }
+
+  // Палец дошёл до буквы: новая - добавляем, предыдущая - шаг назад
+  extendPath(index) {
+    const path = this.path;
+    if (!path.length || index === path[path.length - 1]) return;
+    if (path.length >= 2 && index === path[path.length - 2]) path.pop();
+    else if (!path.includes(index)) path.push(index);
+  }
+
+  // Палец отпущен - проверяем слово
+  endPath() {
+    const word = this.typed;
+    if (!this.path.length) return;
+    this.path = [];
+    if (word.length < 3) return;
+    const row = this.rows.findIndex((p) => p.answer === word);
+    if (row >= 0 && this.found.has(row)) this.say('«' + word + '» уже есть', false);
+    else if (row >= 0) this.markFound(row, '«' + word + '» +' + this.rowPoints(row));
+    else if (this.bonus.includes(word)) this.say('«' + word + '» уже есть в бонусных', false);
+    else if (this.accepted.has(word)) {
+      Progress.addResult(WHEEL_BONUS_POINTS, WHEEL_BONUS_POINTS);
+      this.bonus.push(word);
+      this.gameEarned += WHEEL_BONUS_POINTS;
+      this.say('Бонусное слово «' + word + '» +' + WHEEL_BONUS_POINTS, true);
+    } else this.say('«' + word + '» - нет в словаре', false);
+  }
+
+  say(text, good) { this.message = text; this.messageGood = good; }
+
+  // Подсказка: открыть букву в выбранной строке (если она уже отгадана - в другой) за очки
+  hint() {
+    if (this.solved || this.loading) return;
+    let row = this.selectedRow;
+    if (this.found.has(row)) {
+      row = this.rows.findIndex((p, i) => !this.found.has(i));
+      if (row < 0) return;
+    }
+    const open = this.opened.get(row) || new Set();
+    const closed = [];
+    for (let i = 0; i < this.rows[row].answer.length; i++) if (!open.has(i)) closed.push(i);
+    if (!closed.length || !Progress.spend(HINT_COST)) return;
+    open.add(rnd.pick(closed));
+    this.opened.set(row, open);
+    this.selectedRow = row;
+    this.message = null;
+    // открыты все буквы - строка считается отгаданной (очков за неё уже нет)
+    if (open.size === this.rows[row].answer.length) this.markFound(row, null);
+  }
+
+  markFound(row, text) {
+    const points = this.rowPoints(row);
+    Progress.addResult(points, this.rows[row].answer.length);
+    this.found.add(row);
+    this.gameEarned += points;
+    // вопрос показываем к следующей неотгаданной строке
+    if (this.selectedRow === row) {
+      const next = this.rows.findIndex((p, i) => !this.found.has(i));
+      if (next >= 0) this.selectedRow = next;
+    }
+    this.message = text;
+    this.messageGood = true;
+  }
+}
+
 // ==================== экран ====================
 
 const $app = document.getElementById('app');
@@ -1395,6 +1619,7 @@ function game(name) {
       : name === 'quiz' ? new QuizGame()
       : name === 'daily' ? new DailyGame()
       : name === 'big' ? new BigGame()
+      : name === 'wheel' ? new WheelGame()
       : new FilwordGame();
   }
   return games[name];
@@ -1423,7 +1648,9 @@ const ICONS = {
   quiz: '<svg viewBox="0 0 24 24"><path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-5.99 13c-.59 0-1.05-.47-1.05-1.05 0-.59.47-1.04 1.05-1.04.59 0 1.04.45 1.04 1.04 0 .58-.44 1.05-1.04 1.05zm2.5-6.17c-.63.93-1.23 1.21-1.56 1.81-.13.24-.18.4-.18 1.18h-1.52c0-.41-.06-1.08.26-1.65.41-.73 1.18-1.16 1.63-1.8.48-.68.21-1.94-1.14-1.94-.88 0-1.32.67-1.5 1.23l-1.37-.57C11.51 5.96 12.52 5 13.99 5c1.23 0 2.08.56 2.51 1.26.37.61.58 1.73.01 2.57z"/></svg>',
   daily: '<svg viewBox="0 0 24 24"><path d="M19 4h-1V2h-2v2H8V2H6v2H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 16H5V10h14v10zM9 14H7v-2h2v2zm4 0h-2v-2h2v2zm4 0h-2v-2h2v2zm-8 4H7v-2h2v2zm4 0h-2v-2h2v2zm4 0h-2v-2h2v2z"/></svg>',
   big: '<svg viewBox="0 0 24 24"><path d="M20 2H4c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zM8 20H4v-4h4v4zm0-6H4v-4h4v4zm0-6H4V4h4v4zm6 12h-4v-4h4v4zm0-6h-4v-4h4v4zm0-6h-4V4h4v4zm6 12h-4v-4h4v4zm0-6h-4v-4h4v4zm0-6h-4V4h4v4z"/></svg>',
-  filword: '<svg viewBox="0 0 24 24"><path d="M4 8h4V4H4v4zm6 12h4v-4h-4v4zm-6 0h4v-4H4v4zm0-6h4v-4H4v4zm6 0h4v-4h-4v4zm6-10v4h4V4h-4zm-6 4h4V4h-4v4zm6 6h4v-4h-4v4zm0 6h4v-4h-4v4z"/></svg>'
+  filword: '<svg viewBox="0 0 24 24"><path d="M4 8h4V4H4v4zm6 12h4v-4h-4v4zm-6 0h4v-4H4v4zm0-6h4v-4H4v4zm6 0h4v-4h-4v4zm6-10v4h4V4h-4zm-6 4h4V4h-4v4zm6 6h4v-4h-4v4zm0 6h4v-4h-4v4z"/></svg>',
+  wheel: '<svg viewBox="0 0 24 24"><path d="M13 2.05v3.03c3.39.49 6 3.39 6 6.92 0 .9-.18 1.75-.48 2.54l2.6 1.53c.56-1.24.88-2.62.88-4.07 0-5.18-3.95-9.45-9-9.95zM12 19c-3.87 0-7-3.13-7-7 0-3.53 2.61-6.43 6-6.92V2.05c-5.06.5-9 4.76-9 9.95 0 5.52 4.47 10 9.99 10 3.31 0 6.24-1.61 8.06-4.09l-2.6-1.53C16.17 17.98 14.21 19 12 19z"/></svg>',
+  shuffle: '<svg viewBox="0 0 24 24"><path d="M10.59 9.17 5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z"/></svg>'
 };
 
 function scoreBadge() {
@@ -1492,7 +1719,8 @@ function renderHome() {
     ['quiz', 'Викторина', 'Вопрос и четыре варианта ответа'],
     ['daily', 'Кроссворд дня', 'Новый мини-кроссворд каждый день'],
     ['big', 'Кроссворд', 'Классический по шаблонам'],
-    ['filword', 'Филворд', 'Найдите слова-змейки в поле из букв']
+    ['filword', 'Филворд', 'Найдите слова-змейки в поле из букв'],
+    ['wheel', 'Колесо слов', 'Составляйте слова из букв по кругу']
   ];
   return '<div class="screen">' +
     '<div class="home-header"><div class="home-header-inner"><div class="home-title">' +
@@ -1879,6 +2107,169 @@ function attachFilword() {
   grid.addEventListener('pointercancel', end);
 }
 
+// ----- «Колесо слов» -----
+
+const wordEnding = (n) => (n >= 2 && n <= 4 ? 'Ы' : '');
+
+// Размер круга и центры букв: по кругу, первая - сверху
+function wheelGeometry(n) {
+  const side = 64;
+  // на низких экранах (iPhone SE) круг меньше - чтобы строки со словами помещались над ним
+  const size = Math.max(160, Math.min(260, contentWidth() - 16 - side * 2, Math.floor(window.innerHeight * 0.32)));
+  const radius = size / 2;
+  const orbit = radius * 0.66;
+  const letterRadius = radius * (n >= 7 ? 0.2 : 0.22);
+  const centers = [];
+  for (let i = 0; i < n; i++) {
+    const angle = -Math.PI / 2 + 2 * Math.PI * i / n;
+    centers.push({ x: radius + orbit * Math.cos(angle), y: radius + orbit * Math.sin(angle) });
+  }
+  return { side, size, radius, letterRadius, centers };
+}
+
+function renderWheel() {
+  const g = game('wheel');
+  let body = '<div class="row"><div class="grow">' + levelChips(g.level, false, false) + '</div>' +
+    '<button class="text-btn" data-act="new-wheel">Новое</button></div>';
+  let panel = '';
+  if (g.loading) body += spinner();
+  else if (g.error) body += '<div class="error">' + esc(g.error) + '</div>';
+  else if (g.rows.length) {
+    if (g.solved) {
+      body += '<div class="card result won"><div class="result-text">Все слова отгаданы!</div>' +
+        '<div>Очков: +' + g.gameEarned + (g.bonus.length ? ' · бонусных слов: ' + g.bonus.length : '') + '</div>' +
+        '<button class="btn" data-act="new-wheel">Новое колесо</button></div>';
+    } else {
+      // Вопрос к выбранной строке - подсказка, которой нет в похожих играх
+      const row = Math.min(g.selectedRow, g.rows.length - 1);
+      const p = g.rows[row];
+      body += '<div class="card question-card wheel-question"><div class="caption">' +
+        esc(('Строка ' + (row + 1) + ' · ' + p.answer.length + ' букв' + wordEnding(p.answer.length) +
+          (p.category ? ' · ' + p.category : '')).toUpperCase()) + '</div>' +
+        '<div class="question">' + esc(p.question || 'Вопроса к этому слову нет') + '</div>' +
+        '<div class="muted small">Нажмите на другую строку, чтобы увидеть её вопрос</div></div>';
+    }
+    body += wheelRows(g);
+    body += '<div class="muted small wheel-count">Отгадано: ' + g.found.size + ' из ' + g.rows.length +
+      ' · очков за игру: ' + g.gameEarned + '</div>';
+    if (g.bonus.length) body += '<div class="muted small">Бонусные слова: ' + esc(g.bonus.join(', ')) + '</div>';
+    panel = wheelPanel(g);
+  }
+  return '<div class="screen">' + topBar('Колесо слов') + '<div class="scroll"><div class="content tight">' + body +
+    '</div></div>' + panel + '</div>';
+}
+
+// До 5 строк - одной колонкой; больше - двумя (первая половина слева), чтобы все строки были видны над кругом.
+// Клетки везде одного размера: самая широкая строка экрана (слово слева + слово справа) должна поместиться.
+function wheelRows(g) {
+  const gap = 4;
+  const all = g.rows.map((p, i) => i);
+  const half = Math.ceil(all.length / 2);
+  const columns = all.length > 5 ? [all.slice(0, half), all.slice(half)] : [all];
+  let widest = 0;
+  for (let i = 0; i < columns[0].length; i++) {
+    widest = Math.max(widest, columns.reduce((s, col) => s + (col[i] != null ? g.rows[col[i]].answer.length : 0), 0));
+  }
+  const extra = 8 * (columns.length - 1) + 12 * columns.length + gap * (widest - columns.length);
+  const cell = Math.floor(Math.min(36, (contentWidth() - 24 - extra) / widest));
+  return '<div class="wheel-columns">' + columns.map((col) => '<div class="wheel-column">' + col.map((row) => {
+    const answer = g.rows[row].answer;
+    const found = g.found.has(row);
+    const opened = g.opened.get(row) || new Set();
+    const sel = row === g.selectedRow && !g.solved;
+    return '<button class="wheel-word' + (sel ? ' sel' : '') + '" data-act="wheel-row" data-v="' + row + '" style="gap:' + gap + 'px">' +
+      [...answer].map((ch, i) => {
+        const show = found || opened.has(i);
+        const cls = 'wcell' + (found ? ' found' : '') + (opened.has(i) ? ' revealed' : '');
+        return '<span class="' + cls + '" style="width:' + cell + 'px;height:' + cell + 'px;font-size:' + (cell * 0.55) + 'px">' +
+          (show ? ch : '') + '</span>';
+      }).join('') + '</button>';
+  }).join('') + '</div>').join('') + '</div>';
+}
+
+// Нижняя часть: набираемое слово или сообщение, круг с буквами и кнопки по бокам
+function wheelPanel(g) {
+  const geo = wheelGeometry(g.letters.length);
+  const status = g.message
+    ? '<div class="wheel-message' + (g.messageGood ? ' good' : '') + '">' + esc(g.message) + '</div>' : '';
+  const canHint = !g.solved && Progress.score() >= HINT_COST;
+  const letters = g.letters.map((ch, i) => {
+    const c = geo.centers[i];
+    const d = geo.letterRadius * 2;
+    return '<div class="wheel-letter" data-i="' + i + '" style="left:' + (c.x - geo.letterRadius) + 'px;top:' + (c.y - geo.letterRadius) +
+      'px;width:' + d + 'px;height:' + d + 'px;font-size:' + (geo.letterRadius * 1.15) + 'px">' + ch + '</div>';
+  }).join('');
+  return '<div class="wheel-panel"><div class="wheel-status" id="wheel-status">' + status + '</div>' +
+    '<div class="wheel-line-row">' +
+    '<button class="wheel-side" data-act="wheel-shuffle" style="width:' + geo.side + 'px"' + (g.solved ? ' disabled' : '') + '>' +
+    '<span class="wheel-side-ic">' + ICONS.shuffle + '</span><span>Смешать</span></button>' +
+    '<div class="wheel" id="wheel" style="width:' + geo.size + 'px;height:' + geo.size + 'px">' +
+    '<svg class="wheel-lines" viewBox="0 0 ' + geo.size + ' ' + geo.size + '"><polyline id="wheel-line" points="" ' +
+    'stroke-width="' + (geo.letterRadius * 0.35) + '"/></svg>' + letters + '</div>' +
+    '<button class="wheel-side gold" data-act="wheel-hint" style="width:' + geo.side + 'px"' + (canHint ? '' : ' disabled') + '>' +
+    '<span class="wheel-side-ic">' + ICONS.bulb + '</span><span>Буква (' + HINT_COST + ')</span></button>' +
+    '</div></div>';
+}
+
+// Ведение пальцем по кругу: во время движения меняются только выделение, линия и набранное слово
+function attachWheel() {
+  const wheel = document.getElementById('wheel');
+  const g = games.wheel;
+  if (!wheel || !g || !g.letters.length) return;
+  const geo = wheelGeometry(g.letters.length);
+  const line = document.getElementById('wheel-line');
+  const status = document.getElementById('wheel-status');
+  let active = false;
+  let finger = null;
+
+  const point = (e) => {
+    const rect = wheel.getBoundingClientRect();
+    const k = geo.size / rect.width;
+    return { x: (e.clientX - rect.left) * k, y: (e.clientY - rect.top) * k };
+  };
+  // При движении буква засчитывается ближе к её центру - чтобы не цеплять соседние по пути
+  const hit = (p, strict) => {
+    const limit = geo.letterRadius * (strict ? 0.95 : 1.3);
+    return geo.centers.findIndex((c) => Math.hypot(p.x - c.x, p.y - c.y) <= limit);
+  };
+  const paint = () => {
+    const path = new Set(g.path);
+    wheel.querySelectorAll('.wheel-letter').forEach((el) => el.classList.toggle('on', path.has(+el.dataset.i)));
+    const pts = g.path.map((i) => geo.centers[i]);
+    if (finger && pts.length) pts.push(finger);
+    line.setAttribute('points', pts.map((p) => p.x.toFixed(1) + ',' + p.y.toFixed(1)).join(' '));
+    status.innerHTML = g.path.length ? '<span class="wheel-typed">' + esc(g.typed) + '</span>' : '';
+  };
+  wheel.addEventListener('pointerdown', (e) => {
+    if (g.solved) return;
+    const p = point(e);
+    const i = hit(p, false);
+    if (i < 0) return;
+    g.startPath(i);
+    active = true;
+    finger = p;
+    try { wheel.setPointerCapture(e.pointerId); } catch (err) { /* не важно */ }
+    paint();
+    e.preventDefault();
+  });
+  wheel.addEventListener('pointermove', (e) => {
+    if (!active) return;
+    finger = point(e);
+    const i = hit(finger, true);
+    if (i >= 0) g.extendPath(i);
+    paint();
+  });
+  const end = () => {
+    if (!active) return;
+    active = false;
+    finger = null;
+    g.endPath();
+    render();
+  };
+  wheel.addEventListener('pointerup', end);
+  wheel.addEventListener('pointercancel', end);
+}
+
 // ----- перерисовка -----
 
 function render() {
@@ -1892,6 +2283,7 @@ function render() {
     : current === 'daily' ? renderDaily()
     : current === 'big' ? renderBig()
     : current === 'filword' ? renderFilword()
+    : current === 'wheel' ? renderWheel()
     : renderHome();
   $app.innerHTML = html;
   renderedScreen = current;
@@ -1913,6 +2305,7 @@ function render() {
     }
   }
   if (current === 'filword') attachFilword();
+  if (current === 'wheel') attachWheel();
 }
 let renderedScreen = 'home';
 
@@ -1961,6 +2354,7 @@ function act(name, v) {
       if (games.quiz) games.quiz.newRound();
       if (games.guess) games.guess.next();
       if (games.filword) games.filword.newGame();
+      if (games.wheel) games.wheel.newGame();
       break;
     case 'dialog-close': closeDialog(); return;
     case 'topic': if (Dict.ready) showTopics(current); return;
@@ -2012,6 +2406,12 @@ function screenAct(name, v) {
     if (name === 'level') g.setLevel(+v);
     else if (name === 'new-filword') { g.newGame(); scrollMemory.filword = 0; }
     else if (name === 'fw-hint') g.hint();
+  } else if (current === 'wheel') {
+    if (name === 'level') g.setLevel(+v);
+    else if (name === 'new-wheel') { g.newGame(); scrollMemory.wheel = 0; }
+    else if (name === 'wheel-row') g.selectRow(+v);
+    else if (name === 'wheel-shuffle') g.shuffle();
+    else if (name === 'wheel-hint') g.hint();
   }
 }
 

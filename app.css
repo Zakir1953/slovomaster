@@ -392,3 +392,97 @@ svg { width: 100%; height: 100%; fill: currentColor; display: block; }
 .topic-item { display: block; width: 100%; text-align: left; padding: 12px 20px; font-size: 16px; }
 .topic-item:active { background: #f3f0e8; }
 .topic-item.strong { font-weight: 600; }
+
+/* ---------- «Колесо слов» ---------- */
+.wheel-question { padding: 10px 14px; }
+.wheel-question .question { font-size: 17px; line-height: 22px; margin: 2px 0 2px; }
+.wheel-count { text-align: center; }
+.wheel-columns { display: flex; justify-content: center; gap: 8px; }
+.wheel-column { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.wheel-word {
+  display: flex;
+  padding: 4px;
+  border: 2px solid transparent;
+  border-radius: 8px;
+}
+.wheel-word.sel { border-color: var(--gold); }
+.wcell {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #fff;
+  border: 1.5px solid var(--line);
+  border-radius: 6px;
+  font-weight: 700;
+  color: var(--revealed);
+}
+.wcell.found { background: var(--solved-bg); border-color: var(--positive); color: var(--positive); }
+.wcell.found.revealed { color: var(--revealed); }
+
+.wheel-panel {
+  flex: none;
+  background: var(--keyboard-bg);
+  padding: 6px 8px calc(8px + var(--safe-bottom));
+}
+.wheel-status {
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+.wheel-typed {
+  background: var(--brand);
+  color: #fff;
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: 2px;
+  border-radius: 20px;
+  padding: 0 18px;
+  line-height: 36px;
+}
+.wheel-message { font-size: 15px; font-weight: 600; color: var(--negative); }
+.wheel-message.good { color: var(--positive); }
+.wheel-line-row { display: flex; align-items: center; justify-content: center; }
+.wheel {
+  position: relative;
+  flex: none;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.85);
+  touch-action: none;
+}
+.wheel-lines { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; fill: none; }
+.wheel-lines polyline { stroke: var(--gold); stroke-linecap: round; stroke-linejoin: round; fill: none; }
+.wheel-letter {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  font-weight: 700;
+  color: var(--text);
+  pointer-events: none;
+}
+.wheel-letter.on { background: var(--brand); color: #fff; }
+.wheel-side {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 0;
+  font-size: 11px;
+  line-height: 13px;
+  color: var(--text);
+  flex: none;
+}
+.wheel-side-ic {
+  width: 44px;
+  height: 44px;
+  padding: 10px;
+  border-radius: 50%;
+  background: #fff;
+  color: var(--brand);
+}
+.wheel-side.gold .wheel-side-ic { color: var(--gold); }
+.wheel-side:disabled { color: var(--muted); }
+.wheel-side:disabled .wheel-side-ic { background: rgba(255, 255, 255, 0.5); color: var(--muted); }

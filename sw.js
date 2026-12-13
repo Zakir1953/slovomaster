@@ -2,7 +2,7 @@
 // Офлайн-работа: страницы игры хранятся в телефоне (словарь - отдельно, в IndexedDB, см. app.js).
 // Открывается сохранённая копия сразу, а свежая подкачивается в фоне, если есть интернет.
 // После изменения файлов игры увеличить VERSION - телефон заберёт новые при следующем запуске.
-const VERSION = 'slovomaster-20261123184444';
+const VERSION = 'slovomaster-20261213223641';
 const FILES = ['./', 'index.html', 'app.js', 'app.css', 'solver.js', 'manifest.webmanifest',
   'icon-180.png', 'icon-192.png', 'icon-512.png'];
 
